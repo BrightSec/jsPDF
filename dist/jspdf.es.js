@@ -1,7 +1,7 @@
 /** @license
  *
  * jsPDF - PDF Document creation from JavaScript
- * Version 4.2.1 Built on 2026-10-29T09:37:26.221Z
+ * Version 4.2.1 Built on 2026-12-04T09:25:25.122Z
  *                      CommitID 00000000
  *
  * Copyright (c) 2010-2025 James Hall <james@parall.ax>, https://github.com/MrRio/jsPDF
@@ -11141,7 +11141,6 @@ function parseFontFamily(input) {
     this.lineDashOffset = ctx.lineDashOffset || 0.0;
     this.lineDash = ctx.lineDash || [];
     this.margin = ctx.margin || [0, 0, 0, 0];
-    this.prevPageLastElemOffset = ctx.prevPageLastElemOffset || 0;
     this.ignoreClearRect = typeof ctx.ignoreClearRect === "boolean" ? ctx.ignoreClearRect : true;
     return this;
   };
@@ -11172,6 +11171,7 @@ function parseFontFamily(input) {
     this.context2d.autoPaging = false;
     this.context2d.lastBreak = 0;
     this.context2d.pageBreaks = [];
+    this.context2d.textPageBreaks = [];
 
     // custom: limit q/Q writes to pages the current render can draw on. A render starts on the current page
     // (pageNumber is 1-based, so its 0-based index is pageNumber - 1) and html content flows downwards, but it can
@@ -11779,6 +11779,9 @@ function parseFontFamily(input) {
 
     // custom: 0-based index of the first page the current html render can draw on (see resetContext2D)
     this.firstRenderPageIndex = 0;
+
+    // custom: page breaks for autoPaging: 'text', sorted by y (see computeTextPageBreaks)
+    this.textPageBreaks = [];
   };
 
   /**
@@ -12192,8 +12195,6 @@ function parseFontFamily(input) {
     }, this);
     this.pdf.setPage(tmpPageNumber);
     if (doStackPop && this.ctxStack.length !== 0) {
-      // custom: save/restore prevPageLastElemOffset (related to autoPaging: 'text')
-      var prevPageLastElemOffset = this.ctx.prevPageLastElemOffset;
       this.ctx = this.ctxStack.pop();
       this.fillStyle = this.ctx.fillStyle;
       this.strokeStyle = this.ctx.strokeStyle;
@@ -12203,9 +12204,6 @@ function parseFontFamily(input) {
       this.lineJoin = this.ctx.lineJoin;
       this.lineDash = this.ctx.lineDash;
       this.lineDashOffset = this.ctx.lineDashOffset;
-
-      // custom: save/restore prevPageLastElemOffset  (related to autoPaging: 'text')
-      this.ctx.prevPageLastElemOffset = prevPageLastElemOffset;
     }
   };
 
@@ -12585,82 +12583,265 @@ function parseFontFamily(input) {
     matrix = matrix.multiply(decomposedTransformationMatrix.scale);
     var xRect = matrix.applyToRectangle(new Rectangle(x - sx * clipFactorX, y - sy * clipFactorY, swidth * factorX, sheight * factorY));
     if (this.autoPaging) {
-      var pageArray = getPagesByPath.call(this, xRect);
-      var pages = [];
-      for (var ii = 0; ii < pageArray.length; ii += 1) {
-        if (pages.indexOf(pageArray[ii]) === -1) {
-          pages.push(pageArray[ii]);
-        }
-      }
-      sortPages(pages);
-      var clipPath;
-      var min = pages[0];
-      var max = pages[pages.length - 1];
-      for (var i = min; i < max + 1; i++) {
+      var imageYRange = getPathYRange.call(this, xRect);
+      forEachPageSegment.call(this, imageYRange, function (i, yOffset, clip) {
         this.pdf.setPage(i);
-        var pageWidthMinusMargins = this.pdf.internal.pageSize.width - this.margin[3] - this.margin[1];
-        var topMargin = i === 1 ? this.posY + this.margin[0] : this.margin[0];
-        var firstPageHeight = this.pdf.internal.pageSize.height - this.posY - this.margin[0] - this.margin[2];
-        var pageHeightMinusMargins = this.pdf.internal.pageSize.height - this.margin[0] - this.margin[2];
-        var previousPageHeightSum = i === 1 ? 0 : firstPageHeight + (i - 2) * pageHeightMinusMargins;
         if (this.ctx.clip_path.length !== 0) {
           var tmpPaths = this.path;
-          clipPath = JSON.parse(JSON.stringify(this.ctx.clip_path));
-          this.path = pathPositionRedo(clipPath, this.posX + this.margin[3], -previousPageHeightSum + topMargin + this.ctx.prevPageLastElemOffset);
+          this.path = pathPositionRedo(JSON.parse(JSON.stringify(this.ctx.clip_path)), this.posX + this.margin[3], yOffset);
           drawPaths.call(this, "fill", true);
           this.path = tmpPaths;
         }
-        var tmpRect = JSON.parse(JSON.stringify(xRect));
-        tmpRect = pathPositionRedo([tmpRect], this.posX + this.margin[3], -previousPageHeightSum + topMargin + this.ctx.prevPageLastElemOffset)[0];
-        var needsClipping = (i > min || i < max) && hasMargins.call(this);
-        if (needsClipping) {
-          this.pdf.saveGraphicsState();
-          this.pdf.rect(this.margin[3], this.margin[0], pageWidthMinusMargins, pageHeightMinusMargins, null).clip().discardPath();
+        var tmpRect = pathPositionRedo([JSON.parse(JSON.stringify(xRect))], this.posX + this.margin[3], yOffset)[0];
+        if (clip) {
+          clipToPageArea.call(this, clip);
         }
         this.pdf.addImage(img, "JPEG", tmpRect.x, tmpRect.y, tmpRect.w, tmpRect.h, null, null, angle);
-        if (needsClipping) {
+        if (clip) {
           this.pdf.restoreGraphicsState();
         }
-      }
+      });
     } else {
       this.pdf.addImage(img, "JPEG", xRect.x, xRect.y, xRect.w, xRect.h, null, null, angle);
     }
   };
-  var getPagesByPath = function getPagesByPath(path, pageWrapX, pageWrapY) {
-    var result = [];
-    pageWrapX = pageWrapX || this.pdf.internal.pageSize.width;
-    pageWrapY = pageWrapY || this.pdf.internal.pageSize.height - this.margin[0] - this.margin[2];
-    var yOffset = this.posY + this.ctx.prevPageLastElemOffset;
-    switch (path.type) {
-      default:
-      case "mt":
-      case "lt":
-        result.push(Math.floor((path.y + yOffset) / pageWrapY) + 1);
-        break;
-      case "arc":
-        result.push(Math.floor((path.y + yOffset - path.radius) / pageWrapY) + 1);
-        result.push(Math.floor((path.y + yOffset + path.radius) / pageWrapY) + 1);
-        break;
-      case "qct":
-        var rectOfQuadraticCurve = getQuadraticCurveBoundary(this.ctx.lastPoint.x, this.ctx.lastPoint.y, path.x1, path.y1, path.x, path.y);
-        result.push(Math.floor((rectOfQuadraticCurve.y + yOffset) / pageWrapY) + 1);
-        result.push(Math.floor((rectOfQuadraticCurve.y + rectOfQuadraticCurve.h + yOffset) / pageWrapY) + 1);
-        break;
-      case "bct":
-        var rectOfBezierCurve = getBezierCurveBoundary(this.ctx.lastPoint.x, this.ctx.lastPoint.y, path.x1, path.y1, path.x2, path.y2, path.x, path.y);
-        result.push(Math.floor((rectOfBezierCurve.y + yOffset) / pageWrapY) + 1);
-        result.push(Math.floor((rectOfBezierCurve.y + rectOfBezierCurve.h + yOffset) / pageWrapY) + 1);
-        break;
-      case "rect":
-        result.push(Math.floor((path.y + yOffset) / pageWrapY) + 1);
-        result.push(Math.floor((path.y + path.h + yOffset) / pageWrapY) + 1);
+
+  // custom: layout-based paging for autoPaging: 'text'.
+  // html2canvas doesn't draw top to bottom (CSS painting order: block backgrounds and texts, then inline elements, then
+  // positioned ones), so moving an element to the next page can't depend on what was drawn before it. Page breaks are
+  // computed once from layout before drawing (see html.js) and each element is shifted by the last break above it.
+  // Without breaks (autoPaging: true / 'slice') the shift is always 0.
+  var PAGING_EPSILON = 0.0001;
+  var NO_BREAK_BANDS = [{
+    top: -Infinity,
+    bottom: Infinity,
+    shift: 0
+  }];
+  var getPageContentHeight = function getPageContentHeight() {
+    return this.pdf.internal.pageSize.height - this.margin[0] - this.margin[2];
+  };
+
+  /**
+   * Computes page breaks for autoPaging: 'text' from text line boxes. Coordinates are in canvas space (the space of
+   * fillText() coordinates after transformation, posY not included).
+   * For every page boundary the lines crossing it are moved to the next page: the break starts at the highest top
+   * of these lines and everything below it is shifted down. Lines taller than a page are not moved.
+   *
+   * @name computeTextPageBreaks
+   * @function
+   * @param tops {number[]} line box tops
+   * @param bottoms {number[]} line box bottoms, in the same order as tops
+   * @returns {Array<{y: number, shift: number}>} breaks sorted by y, shift is cumulative
+   */
+  Context2D.prototype.computeTextPageBreaks = function (tops, bottoms) {
+    var breaks = [];
+    var pageHeight = getPageContentHeight.call(this);
+    var count = tops.length;
+    this.textPageBreaks = breaks;
+    if (count === 0 || !(pageHeight > 0)) {
+      return breaks;
     }
-    for (var i = 0; i < result.length; i += 1) {
-      while (this.pdf.internal.getNumberOfPages() < result[i]) {
-        addPage.call(this);
+    var order = new Uint32Array(count);
+    for (var i = 0; i < count; i++) {
+      order[i] = i;
+    }
+    order.sort(function (a, b) {
+      return tops[a] - tops[b];
+    });
+    var sortedTops = new Float64Array(count);
+    var sortedBottoms = new Float64Array(count);
+    var maxLineHeight = 0;
+    var contentBottom = -Infinity;
+    for (var j = 0; j < count; j++) {
+      sortedTops[j] = tops[order[j]];
+      sortedBottoms[j] = bottoms[order[j]];
+      maxLineHeight = Math.max(maxLineHeight, sortedBottoms[j] - sortedTops[j]);
+      contentBottom = Math.max(contentBottom, sortedBottoms[j]);
+    }
+    var shift = 0;
+    var boundary = (Math.floor(this.posY / pageHeight) + 1) * pageHeight - this.posY;
+    // custom: a break consumes at least one distinct line and any other iteration advances by a page, so this is more
+    // than any valid layout needs; it only guards against endless loops on degenerate input (the render must not hang)
+    var iterationLimit = count + Math.ceil(contentBottom / pageHeight) + 2;
+    for (var iteration = 0; iteration < iterationLimit && boundary - shift < contentBottom; iteration++) {
+      var layoutBoundary = boundary - shift;
+      var crossingLines = findLinesCrossing(sortedTops, sortedBottoms, maxLineHeight, layoutBoundary);
+      // lines that don't fit on a page anyway stay where they are and are cut
+      if (crossingLines && crossingLines.bottom - crossingLines.top <= pageHeight + PAGING_EPSILON) {
+        shift += layoutBoundary - crossingLines.top;
+        breaks.push({
+          y: crossingLines.top,
+          shift: shift
+        });
+      }
+      boundary += pageHeight;
+    }
+    return breaks;
+  };
+
+  // tops are sorted ascending; returns the highest top and the lowest bottom of lines crossing y, null if there are none
+  var findLinesCrossing = function findLinesCrossing(tops, bottoms, maxLineHeight, y) {
+    var low = 0;
+    var high = tops.length;
+    while (low < high) {
+      var middle = low + high >>> 1;
+      if (tops[middle] < y - PAGING_EPSILON) {
+        low = middle + 1;
+      } else {
+        high = middle;
       }
     }
-    return result;
+    var top = Infinity;
+    var bottom = -Infinity;
+    for (var i = low - 1; i >= 0 && tops[i] > y - maxLineHeight - PAGING_EPSILON; i--) {
+      if (bottoms[i] > y + PAGING_EPSILON) {
+        top = tops[i];
+        bottom = Math.max(bottom, bottoms[i]);
+      }
+    }
+    return top === Infinity ? null : {
+      top: top,
+      bottom: bottom
+    };
+  };
+  // index of the last break with break.y <= y, -1 if there is none
+  var findBreakIndex = function findBreakIndex(breaks, y) {
+    var low = 0;
+    var high = breaks.length;
+    while (low < high) {
+      var middle = low + high >>> 1;
+      if (breaks[middle].y <= y) {
+        low = middle + 1;
+      } else {
+        high = middle;
+      }
+    }
+    return low - 1;
+  };
+  var getTextPagingShift = function getTextPagingShift(y) {
+    var index = findBreakIndex(this.textPageBreaks, y + PAGING_EPSILON);
+    return index < 0 ? 0 : this.textPageBreaks[index].shift;
+  };
+
+  // y ranges between consecutive breaks that the element's y range intersects
+  var getTextPagingBands = function getTextPagingBands(yRange) {
+    var breaks = this.textPageBreaks;
+    if (this.autoPaging !== "text" || breaks.length === 0) {
+      return NO_BREAK_BANDS;
+    }
+    var first = findBreakIndex(breaks, yRange.min + PAGING_EPSILON);
+    var last = Math.max(first, findBreakIndex(breaks, yRange.max - PAGING_EPSILON));
+    var bands = [];
+    for (var i = first; i <= last; i++) {
+      bands.push({
+        top: i < 0 ? -Infinity : breaks[i].y,
+        bottom: i + 1 < breaks.length ? breaks[i + 1].y : Infinity,
+        shift: i < 0 ? 0 : breaks[i].shift
+      });
+    }
+    return bands;
+  };
+  var getPathYRange = function getPathYRange(path) {
+    var curve;
+    switch (path.type) {
+      case "arc":
+        return {
+          min: path.y - path.radius,
+          max: path.y + path.radius
+        };
+      case "qct":
+        curve = getQuadraticCurveBoundary(this.ctx.lastPoint.x, this.ctx.lastPoint.y, path.x1, path.y1, path.x, path.y);
+        return {
+          min: Math.min(curve.y, curve.y + curve.h),
+          max: Math.max(curve.y, curve.y + curve.h)
+        };
+      case "bct":
+        curve = getBezierCurveBoundary(this.ctx.lastPoint.x, this.ctx.lastPoint.y, path.x1, path.y1, path.x2, path.y2, path.x, path.y);
+        return {
+          min: Math.min(curve.y, curve.y + curve.h),
+          max: Math.max(curve.y, curve.y + curve.h)
+        };
+      case "rect":
+        return {
+          min: Math.min(path.y, path.y + path.h),
+          max: Math.max(path.y, path.y + path.h)
+        };
+      default:
+        return {
+          min: path.y,
+          max: path.y
+        };
+    }
+  };
+
+  // y offset that maps canvas y to the y on the given page
+  var getPageYOffset = function getPageYOffset(page) {
+    var topMargin = page === 1 ? this.posY + this.margin[0] : this.margin[0];
+    var firstPageHeight = this.pdf.internal.pageSize.height - this.posY - this.margin[0] - this.margin[2];
+    var previousPageHeightSum = page === 1 ? 0 : firstPageHeight + (page - 2) * getPageContentHeight.call(this);
+    return -previousPageHeightSum + topMargin;
+  };
+
+  // 1-based pages of the y range, missing pages are added
+  var getPageRange = function getPageRange(yRange, shift) {
+    var pageHeight = getPageContentHeight.call(this);
+    var offset = this.posY + shift;
+    // custom: break lines sit exactly on page boundaries, so rounding errors of posY + shift could put the first element
+    // of a page onto the previous one (and an element ending on a boundary onto the next one); tolerance is limited to
+    // 'text' mode, the other modes keep their exact legacy behavior
+    var tolerance = this.autoPaging === "text" ? PAGING_EPSILON : 0;
+    var first = Math.floor((yRange.min + offset + tolerance) / pageHeight) + 1;
+    var last = Math.max(first, Math.floor((yRange.max + offset - tolerance) / pageHeight) + 1);
+    while (this.pdf.internal.getNumberOfPages() < last) {
+      addPage.call(this);
+    }
+    return {
+      first: first,
+      last: last
+    };
+  };
+
+  /**
+   * Calls back for every page the element is drawn on. An element crossing a text page break is drawn once per band
+   * (y range between breaks) with the band's shift and clipped to the band, so its parts stay next to their texts.
+   * Callback args: page number, y offset for pathPositionRedo(), clip area ({top, bottom} on page) or null.
+   */
+  var forEachPageSegment = function forEachPageSegment(yRange, callback) {
+    var bands = getTextPagingBands.call(this, yRange);
+    var bandClipping = bands.length > 1;
+    var marginsPresent = hasMargins.call(this);
+    var pageTop = this.margin[0];
+    var pageBottom = pageTop + getPageContentHeight.call(this);
+    for (var b = 0; b < bands.length; b++) {
+      var band = bands[b];
+      var pages = getPageRange.call(this, {
+        min: Math.max(yRange.min, band.top),
+        max: Math.min(yRange.max, band.bottom)
+      }, band.shift);
+      var pageClipping = pages.first < pages.last && marginsPresent;
+      for (var page = pages.first; page <= pages.last; page++) {
+        var yOffset = getPageYOffset.call(this, page) + band.shift;
+        var clip = null;
+        if (bandClipping || pageClipping) {
+          clip = {
+            top: pageTop,
+            bottom: pageBottom
+          };
+          if (bandClipping) {
+            clip.top = Math.max(clip.top, band.top + yOffset);
+            clip.bottom = Math.min(clip.bottom, band.bottom + yOffset);
+            if (clip.bottom - clip.top <= PAGING_EPSILON) {
+              continue;
+            }
+          }
+        }
+        callback.call(this, page, yOffset, clip);
+      }
+    }
+  };
+  var clipToPageArea = function clipToPageArea(clip) {
+    this.pdf.saveGraphicsState();
+    this.pdf.rect(this.margin[3], clip.top, this.pdf.internal.pageSize.width - this.margin[3] - this.margin[1], clip.bottom - clip.top, null).clip().discardPath();
   };
   var addPage = function addPage() {
     var fillStyle = this.fillStyle;
@@ -12705,11 +12886,6 @@ function parseFontFamily(input) {
     }
     return paths;
   };
-  var sortPages = function sortPages(pages) {
-    return pages.sort(function (a, b) {
-      return a - b;
-    });
-  };
   var pathPreProcess = function pathPreProcess(rule, isClip) {
     var fillStyle = this.fillStyle;
     var strokeStyle = this.strokeStyle;
@@ -12719,61 +12895,42 @@ function parseFontFamily(input) {
     var lineJoin = this.lineJoin;
     if (this.autoPaging) {
       var origPath = JSON.parse(JSON.stringify(this.path));
-      var xPath = JSON.parse(JSON.stringify(this.path));
-      var clipPath;
-      var tmpPath;
-      var pages = [];
-      for (var i = 0; i < xPath.length; i++) {
-        if (typeof xPath[i].x !== "undefined") {
-          var page = getPagesByPath.call(this, xPath[i]);
-          for (var ii = 0; ii < page.length; ii += 1) {
-            if (pages.indexOf(page[ii]) === -1) {
-              pages.push(page[ii]);
+      var pathYRange = null;
+      for (var i = 0; i < origPath.length; i++) {
+        if (typeof origPath[i].x !== "undefined") {
+          var segmentYRange = getPathYRange.call(this, origPath[i]);
+          pathYRange = pathYRange ? {
+            min: Math.min(pathYRange.min, segmentYRange.min),
+            max: Math.max(pathYRange.max, segmentYRange.max)
+          } : segmentYRange;
+        }
+      }
+      if (pathYRange) {
+        forEachPageSegment.call(this, pathYRange, function (k, yOffset, clip) {
+          this.pdf.setPage(k);
+          this.fillStyle = fillStyle;
+          this.strokeStyle = strokeStyle;
+          this.lineCap = lineCap;
+          this.lineWidth = lineWidth;
+          this.lineJoin = lineJoin;
+          if (this.ctx.clip_path.length !== 0) {
+            var tmpPaths = this.path;
+            this.path = pathPositionRedo(JSON.parse(JSON.stringify(this.ctx.clip_path)), this.posX + this.margin[3], yOffset);
+            drawPaths.call(this, rule, true);
+            this.path = tmpPaths;
+          }
+          this.path = pathPositionRedo(JSON.parse(JSON.stringify(origPath)), this.posX + this.margin[3], yOffset);
+          if (isClip === false || k === 0) {
+            if (clip) {
+              clipToPageArea.call(this, clip);
+            }
+            drawPaths.call(this, rule, isClip);
+            if (clip) {
+              this.pdf.restoreGraphicsState();
             }
           }
-        }
-      }
-      for (var j = 0; j < pages.length; j++) {
-        while (this.pdf.internal.getNumberOfPages() < pages[j]) {
-          addPage.call(this);
-        }
-      }
-      sortPages(pages);
-      var min = pages[0];
-      var max = pages[pages.length - 1];
-      for (var k = min; k < max + 1; k++) {
-        this.pdf.setPage(k);
-        this.fillStyle = fillStyle;
-        this.strokeStyle = strokeStyle;
-        this.lineCap = lineCap;
-        this.lineWidth = lineWidth;
-        this.lineJoin = lineJoin;
-        var pageWidthMinusMargins = this.pdf.internal.pageSize.width - this.margin[3] - this.margin[1];
-        var topMargin = k === 1 ? this.posY + this.margin[0] : this.margin[0];
-        var firstPageHeight = this.pdf.internal.pageSize.height - this.posY - this.margin[0] - this.margin[2];
-        var pageHeightMinusMargins = this.pdf.internal.pageSize.height - this.margin[0] - this.margin[2];
-        var previousPageHeightSum = k === 1 ? 0 : firstPageHeight + (k - 2) * pageHeightMinusMargins;
-        if (this.ctx.clip_path.length !== 0) {
-          var tmpPaths = this.path;
-          clipPath = JSON.parse(JSON.stringify(this.ctx.clip_path));
-          this.path = pathPositionRedo(clipPath, this.posX + this.margin[3], -previousPageHeightSum + topMargin + this.ctx.prevPageLastElemOffset);
-          drawPaths.call(this, rule, true);
-          this.path = tmpPaths;
-        }
-        tmpPath = JSON.parse(JSON.stringify(origPath));
-        this.path = pathPositionRedo(tmpPath, this.posX + this.margin[3], -previousPageHeightSum + topMargin + this.ctx.prevPageLastElemOffset);
-        if (isClip === false || k === 0) {
-          var needsClipping = (k > min || k < max) && hasMargins.call(this);
-          if (needsClipping) {
-            this.pdf.saveGraphicsState();
-            this.pdf.rect(this.margin[3], this.margin[0], pageWidthMinusMargins, pageHeightMinusMargins, null).clip().discardPath();
-          }
-          drawPaths.call(this, rule, isClip);
-          if (needsClipping) {
-            this.pdf.restoreGraphicsState();
-          }
-        }
-        this.lineWidth = oldLineWidth;
+          this.lineWidth = oldLineWidth;
+        });
       }
       this.path = origPath;
     } else {
@@ -13030,88 +13187,84 @@ function parseFontFamily(input) {
       matrix = matrix.multiply(decomposedTransformationMatrix.scale);
       var baselineRect = this.ctx.transform.applyToRectangle(new Rectangle(options.x, yBaseLine, textDimensions.w, textDimensions.h));
       var textBounds = matrix.applyToRectangle(new Rectangle(options.x, yTop, textDimensions.w, textDimensions.h));
-      var pageArray = getPagesByPath.call(this, textBounds);
-      var pages = [];
-      for (var ii = 0; ii < pageArray.length; ii += 1) {
-        if (pages.indexOf(pageArray[ii]) === -1) {
-          pages.push(pageArray[ii]);
-        }
+      var doSlice = this.autoPaging !== "text";
+      var shift = 0;
+      var pages;
+      if (doSlice) {
+        pages = getPageRange.call(this, getPathYRange.call(this, textBounds), 0);
+      } else {
+        // custom: autoPaging 'text' never splits a text, it is placed by the vertical center of its glyph box. The
+        // center always lies inside the layout box used for computeTextPageBreaks(), the baseline doesn't: it depends
+        // on textBaseline (html2canvas draws list markers with 'middle') and can end up past a break line, so the
+        // marker would leave its line.
+        var textCenterY = textBounds.y + textBounds.h / 2;
+        shift = getTextPagingShift.call(this, textCenterY);
+        pages = getPageRange.call(this, {
+          min: textCenterY,
+          max: textCenterY
+        }, shift);
       }
-      sortPages(pages);
-      var min = pages[0];
-      var max = pages[pages.length - 1];
+      var min = pages.first;
+      var max = pages.last;
       for (var i = min; i < max + 1; i++) {
         this.pdf.setPage(i);
-        var topMargin = i === 1 ? this.posY + this.margin[0] : this.margin[0];
-        var firstPageHeight = this.pdf.internal.pageSize.height - this.posY - this.margin[0] - this.margin[2];
-        var pageHeightMinusBottomMargin = this.pdf.internal.pageSize.height - this.margin[2];
-        var pageHeightMinusMargins = pageHeightMinusBottomMargin - this.margin[0];
+        var pageHeightMinusMargins = getPageContentHeight.call(this);
         var pageWidthMinusRightMargin = this.pdf.internal.pageSize.width - this.margin[1];
         var pageWidthMinusMargins = pageWidthMinusRightMargin - this.margin[3];
-        var previousPageHeightSum = i === 1 ? 0 : firstPageHeight + (i - 2) * pageHeightMinusMargins;
+        var yOffset = getPageYOffset.call(this, i) + shift;
         if (this.ctx.clip_path.length !== 0) {
           var tmpPaths = this.path;
           clipPath = JSON.parse(JSON.stringify(this.ctx.clip_path));
-          this.path = pathPositionRedo(clipPath, this.posX + this.margin[3], -1 * previousPageHeightSum + topMargin);
+          this.path = pathPositionRedo(clipPath, this.posX + this.margin[3], yOffset);
           drawPaths.call(this, "fill", true);
           this.path = tmpPaths;
         }
-        var textBoundsOnPage = pathPositionRedo([JSON.parse(JSON.stringify(textBounds))], this.posX + this.margin[3], -previousPageHeightSum + topMargin + this.ctx.prevPageLastElemOffset)[0];
+        var textBoundsOnPage = pathPositionRedo([JSON.parse(JSON.stringify(textBounds))], this.posX + this.margin[3], yOffset)[0];
         if (options.scale >= 0.01) {
           oldSize = this.pdf.internal.getFontSize();
           this.pdf.setFontSize(oldSize * options.scale);
           oldLineWidth = this.lineWidth;
           this.lineWidth = oldLineWidth * options.scale;
         }
-        var doSlice = this.autoPaging !== "text";
-        if (doSlice || textBoundsOnPage.y + textBoundsOnPage.h <= pageHeightMinusBottomMargin) {
-          // custom: number precision workaround
-          var EPSILON = 0.0001;
-          if (doSlice || textBoundsOnPage.y + EPSILON >= topMargin && textBoundsOnPage.x - EPSILON <= pageWidthMinusRightMargin) {
-            var croppedText = doSlice ? options.text : this.pdf.splitTextToSize(options.text, options.maxWidth || pageWidthMinusRightMargin - textBoundsOnPage.x)[0];
-            var baseLineRectOnPage = pathPositionRedo([JSON.parse(JSON.stringify(baselineRect))], this.posX + this.margin[3], -previousPageHeightSum + topMargin + this.ctx.prevPageLastElemOffset)[0];
-            var needsClipping = doSlice && (i > min || i < max) && hasMargins.call(this);
-            if (needsClipping) {
-              this.pdf.saveGraphicsState();
-              this.pdf.rect(this.margin[3], this.margin[0], pageWidthMinusMargins, pageHeightMinusMargins, null).clip().discardPath();
-            }
-            this.pdf.text(croppedText, baseLineRectOnPage.x, baseLineRectOnPage.y, {
-              angle: options.angle,
-              align: textAlign,
-              renderingMode: options.renderingMode
-            });
 
-            // custom: adding links (linkMeta comes from custom html2canvas linkCallback)
-            if (this.linkMeta) {
-              var x1 = this.linkMeta.bounds.left;
-              var x2 = x1 + this.linkMeta.bounds.width;
-              var y1 = this.linkMeta.bounds.top;
-              var y2 = y1 + this.linkMeta.bounds.height;
-              if (options.origX >= x1 && options.origX <= x2 && options.origY >= y1 && options.origY <= y2) {
-                var _baseLineRectOnPage = baseLineRectOnPage,
-                  x = _baseLineRectOnPage.x,
-                  y = _baseLineRectOnPage.y,
-                  h = _baseLineRectOnPage.h,
-                  w = _baseLineRectOnPage.w;
-                this.pdf.link(x, y - h, w, h, {
-                  url: this.linkMeta.href
-                });
-                if (this.didAddLink) {
-                  this.didAddLink(i, x, y - h, w, h, this.linkMeta.href);
-                }
+        // custom: number precision workaround
+        var EPSILON = 0.0001;
+        if (doSlice || textBoundsOnPage.x - EPSILON <= pageWidthMinusRightMargin) {
+          var croppedText = doSlice ? options.text : this.pdf.splitTextToSize(options.text, options.maxWidth || pageWidthMinusRightMargin - textBoundsOnPage.x)[0];
+          var baseLineRectOnPage = pathPositionRedo([JSON.parse(JSON.stringify(baselineRect))], this.posX + this.margin[3], yOffset)[0];
+          var needsClipping = doSlice && min < max && hasMargins.call(this);
+          if (needsClipping) {
+            this.pdf.saveGraphicsState();
+            this.pdf.rect(this.margin[3], this.margin[0], pageWidthMinusMargins, pageHeightMinusMargins, null).clip().discardPath();
+          }
+          this.pdf.text(croppedText, baseLineRectOnPage.x, baseLineRectOnPage.y, {
+            angle: options.angle,
+            align: textAlign,
+            renderingMode: options.renderingMode
+          });
+
+          // custom: adding links (linkMeta comes from custom html2canvas linkCallback)
+          if (this.linkMeta) {
+            var x1 = this.linkMeta.bounds.left;
+            var x2 = x1 + this.linkMeta.bounds.width;
+            var y1 = this.linkMeta.bounds.top;
+            var y2 = y1 + this.linkMeta.bounds.height;
+            if (options.origX >= x1 && options.origX <= x2 && options.origY >= y1 && options.origY <= y2) {
+              var _baseLineRectOnPage = baseLineRectOnPage,
+                x = _baseLineRectOnPage.x,
+                y = _baseLineRectOnPage.y,
+                h = _baseLineRectOnPage.h,
+                w = _baseLineRectOnPage.w;
+              this.pdf.link(x, y - h, w, h, {
+                url: this.linkMeta.href
+              });
+              if (this.didAddLink) {
+                this.didAddLink(i, x, y - h, w, h, this.linkMeta.href);
               }
             }
-            if (needsClipping) {
-              this.pdf.restoreGraphicsState();
-            }
           }
-        } else {
-          // This text is the last element of the page, but it got cut off due to the margin
-          // so we render it in the next page
-
-          if (textBoundsOnPage.y < pageHeightMinusBottomMargin) {
-            // As a result, all other elements have their y offset increased
-            this.ctx.prevPageLastElemOffset += pageHeightMinusBottomMargin - textBoundsOnPage.y;
+          if (needsClipping) {
+            this.pdf.restoreGraphicsState();
           }
         }
         if (options.scale >= 0.01) {
@@ -13832,6 +13985,44 @@ function parseFontFamily(input) {
       document.body.removeChild(this.prop.overlay);
     });
   };
+
+  /**
+   * custom: collects line boxes of all text nodes in canvas coordinates, i.e. the coordinates html2canvas passes to
+   * fillText(): relative to the rendered element and multiplied by the html2canvas scale.
+   * One getClientRects() call per text node (one rect per line fragment); layout is read only, nothing is written.
+   */
+  function collectTextLineBoxes(container, html2canvasOptions) {
+    var scale = typeof html2canvasOptions.scale === "number" ? html2canvasOptions.scale : window.devicePixelRatio || 1;
+    var originY = container.getBoundingClientRect().top + (html2canvasOptions.y || 0);
+    var tops = [];
+    var bottoms = [];
+    var range = container.ownerDocument.createRange();
+    var walker = container.ownerDocument.createTreeWalker(container, NodeFilter.SHOW_TEXT);
+    var nonWhitespace = /\S/;
+    for (var node = walker.nextNode(); node; node = walker.nextNode()) {
+      if (!nonWhitespace.test(node.data)) {
+        continue;
+      }
+      range.selectNodeContents(node);
+      var rects = range.getClientRects();
+      for (var i = 0; i < rects.length; i++) {
+        var rect = rects[i];
+        var top = (rect.top - originY) * scale;
+        var bottom = (rect.bottom - originY) * scale;
+        if (rect.width > 0 && rect.height > 0 && isFinite(top) && isFinite(bottom)) {
+          tops.push(top);
+          bottoms.push(bottom);
+        }
+      }
+    }
+    if (range.detach) {
+      range.detach();
+    }
+    return {
+      tops: tops,
+      bottoms: bottoms
+    };
+  }
   Worker.prototype.toContext2d = function toContext2d() {
     // Set up function prerequisites.
     var prereqs = [function checkContainer() {
@@ -13886,6 +14077,14 @@ function parseFontFamily(input) {
           bounds: bounds
         };
       };
+
+      // custom: autoPaging 'text' breaks are computed from layout before drawing (see Context2D.computeTextPageBreaks)
+      if (pdf.context2d.autoPaging === "text") {
+        var lineBoxes = collectTextLineBoxes(this.prop.container, options);
+        pdf.context2d.computeTextPageBreaks(lineBoxes.tops, lineBoxes.bottoms);
+      } else {
+        pdf.context2d.textPageBreaks = [];
+      }
       options.windowHeight = options.windowHeight || 0;
       options.windowHeight = options.windowHeight == 0 ? Math.max(this.prop.container.clientHeight, this.prop.container.scrollHeight, this.prop.container.offsetHeight) : options.windowHeight;
       pdf.context2d.save(true);
@@ -13899,8 +14098,10 @@ function parseFontFamily(input) {
       this.prop.canvas = canvas;
       document.body.removeChild(this.prop.overlay);
 
-      // custom: calculate and return last y position
-      return this.opt.jsPDF.context2d.posY + this.prop.container.offsetHeight;
+      // custom: calculate and return last y position, including the space added by autoPaging 'text' breaks
+      var textPageBreaks = this.opt.jsPDF.context2d.textPageBreaks;
+      var textPagingShift = textPageBreaks.length ? textPageBreaks[textPageBreaks.length - 1].shift : 0;
+      return this.opt.jsPDF.context2d.posY + this.prop.container.offsetHeight + textPagingShift;
     });
   };
   Worker.prototype.toImg = function toImg() {

@@ -416,6 +416,55 @@ import { globalObject } from "../libs/globalObject.js";
       });
   };
 
+  /**
+   * custom: collects line boxes of all text nodes in canvas coordinates, i.e. the coordinates html2canvas passes to
+   * fillText(): relative to the rendered element and multiplied by the html2canvas scale.
+   * One getClientRects() call per text node (one rect per line fragment); layout is read only, nothing is written.
+   */
+  function collectTextLineBoxes(container, html2canvasOptions) {
+    var scale =
+      typeof html2canvasOptions.scale === "number"
+        ? html2canvasOptions.scale
+        : window.devicePixelRatio || 1;
+    var originY =
+      container.getBoundingClientRect().top + (html2canvasOptions.y || 0);
+    var tops = [];
+    var bottoms = [];
+    var range = container.ownerDocument.createRange();
+    var walker = container.ownerDocument.createTreeWalker(
+      container,
+      NodeFilter.SHOW_TEXT
+    );
+    var nonWhitespace = /\S/;
+
+    for (var node = walker.nextNode(); node; node = walker.nextNode()) {
+      if (!nonWhitespace.test(node.data)) {
+        continue;
+      }
+      range.selectNodeContents(node);
+      var rects = range.getClientRects();
+      for (var i = 0; i < rects.length; i++) {
+        var rect = rects[i];
+        var top = (rect.top - originY) * scale;
+        var bottom = (rect.bottom - originY) * scale;
+        if (
+          rect.width > 0 &&
+          rect.height > 0 &&
+          isFinite(top) &&
+          isFinite(bottom)
+        ) {
+          tops.push(top);
+          bottoms.push(bottom);
+        }
+      }
+    }
+    if (range.detach) {
+      range.detach();
+    }
+
+    return { tops: tops, bottoms: bottoms };
+  }
+
   Worker.prototype.toContext2d = function toContext2d() {
     // Set up function prerequisites.
     var prereqs = [
@@ -491,6 +540,17 @@ import { globalObject } from "../libs/globalObject.js";
           pdf.context2d.linkMeta = { href, bounds };
         };
 
+        // custom: autoPaging 'text' breaks are computed from layout before drawing (see Context2D.computeTextPageBreaks)
+        if (pdf.context2d.autoPaging === "text") {
+          var lineBoxes = collectTextLineBoxes(this.prop.container, options);
+          pdf.context2d.computeTextPageBreaks(
+            lineBoxes.tops,
+            lineBoxes.bottoms
+          );
+        } else {
+          pdf.context2d.textPageBreaks = [];
+        }
+
         options.windowHeight = options.windowHeight || 0;
         options.windowHeight =
           options.windowHeight == 0
@@ -514,8 +574,16 @@ import { globalObject } from "../libs/globalObject.js";
         this.prop.canvas = canvas;
         document.body.removeChild(this.prop.overlay);
 
-        // custom: calculate and return last y position
-        return this.opt.jsPDF.context2d.posY + this.prop.container.offsetHeight;
+        // custom: calculate and return last y position, including the space added by autoPaging 'text' breaks
+        var textPageBreaks = this.opt.jsPDF.context2d.textPageBreaks;
+        var textPagingShift = textPageBreaks.length
+          ? textPageBreaks[textPageBreaks.length - 1].shift
+          : 0;
+        return (
+          this.opt.jsPDF.context2d.posY +
+          this.prop.container.offsetHeight +
+          textPagingShift
+        );
       });
   };
 
