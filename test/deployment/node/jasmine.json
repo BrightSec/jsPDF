@@ -1,7 +1,11 @@
 {
   "spec_dir": "test",
   "spec_files": ["specs/**/*[sS]pec.js", "!**/*nospec.js"],
-  "helpers": ["deployment/node/loadGlobals.js", "utils/compare.js"],
+  "helpers": [
+    "deployment/node/loadGlobals.js",
+    "utils/compare.js",
+    "utils/pdf-content.js"
+  ],
   "stop-on-failure": false,
   "stopSpecOnExpectationFailure": false,
   "random": false

@@ -21,6 +21,7 @@ module.exports = config => {
       "node_modules/html2canvas/dist/html2canvas.js",
       "node_modules/dompurify/dist/purify.js",
       "test/utils/compare.js",
+      "test/utils/pdf-content.js",
       {
         pattern: "test/specs/*.spec.js",
         included: true
