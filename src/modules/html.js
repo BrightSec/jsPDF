@@ -416,16 +416,20 @@ import { globalObject } from "../libs/globalObject.js";
       });
   };
 
+  /** custom: the scale html2canvas renders with, it falls back to the device pixel ratio like html2canvas does */
+  function getRenderScale(html2canvasOptions) {
+    return typeof html2canvasOptions.scale === "number"
+      ? html2canvasOptions.scale
+      : window.devicePixelRatio || 1;
+  }
+
   /**
    * custom: collects line boxes of all text nodes in canvas coordinates, i.e. the coordinates html2canvas passes to
    * fillText(): relative to the rendered element and multiplied by the html2canvas scale.
    * One getClientRects() call per text node (one rect per line fragment); layout is read only, nothing is written.
    */
   function collectTextLineBoxes(container, html2canvasOptions) {
-    var scale =
-      typeof html2canvasOptions.scale === "number"
-        ? html2canvasOptions.scale
-        : window.devicePixelRatio || 1;
+    var scale = getRenderScale(html2canvasOptions);
     var originY =
       container.getBoundingClientRect().top + (html2canvasOptions.y || 0);
     var tops = [];
@@ -540,6 +544,9 @@ import { globalObject } from "../libs/globalObject.js";
           pdf.context2d.linkMeta = { href, bounds };
         };
 
+        // custom: effective scale of the render, used to convert the element height for the returned end y position
+        this.prop.renderScale = getRenderScale(options);
+
         // custom: autoPaging 'text' breaks are computed from layout before drawing (see Context2D.computeTextPageBreaks)
         if (pdf.context2d.autoPaging === "text") {
           var lineBoxes = collectTextLineBoxes(this.prop.container, options);
@@ -574,14 +581,15 @@ import { globalObject } from "../libs/globalObject.js";
         this.prop.canvas = canvas;
         document.body.removeChild(this.prop.overlay);
 
-        // custom: calculate and return last y position, including the space added by autoPaging 'text' breaks
+        // custom: calculate and return last y position in jsPDF units: the height of the element is in CSS px and
+        // the space added by autoPaging 'text' breaks is already in jsPDF units
         var textPageBreaks = this.opt.jsPDF.context2d.textPageBreaks;
         var textPagingShift = textPageBreaks.length
           ? textPageBreaks[textPageBreaks.length - 1].shift
           : 0;
         return (
           this.opt.jsPDF.context2d.posY +
-          this.prop.container.offsetHeight +
+          this.prop.container.offsetHeight * this.prop.renderScale +
           textPagingShift
         );
       });
@@ -1118,7 +1126,12 @@ import { globalObject } from "../libs/globalObject.js";
    * </li>
    * <li>
    *   <code>'text'</code>: Trys not to cut text in half across page breaks. Works best for documents consisting
-   *   mostly of a single column of text.
+   *   mostly of a single column of text. Lines that cross a page break are moved to the next page together with
+   *   everything below them, and backgrounds and images crossing the break are split. The breaks are computed
+   *   from the text nodes of the rendered element, using its layout in the current window: text html2canvas draws that
+   *   is not a text node (pseudo element content, input values) is not considered and can cross a page break, and
+   *   layout that depends on the size of the window (<code>vh</code> units, media queries) can differ from the one
+   *   html2canvas renders when it renders a clone of the element.
    * </li>
    * </ul>
    * Default is <code>true</code>.

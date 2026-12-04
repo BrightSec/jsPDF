@@ -157,6 +157,40 @@ describe("Module: Context2D autoPaging 'text' layout-based page breaks", () => {
       }
     });
 
+    it("moves a line that starts above the break line but has its middle below it", () => {
+      var doc = createDoc();
+      // the first line crosses the boundary, the second one ends exactly on it and starts above the first one
+      var breaks = doc.context2d.computeTextPageBreaks(
+        [CONTENT_HEIGHT - 10, CONTENT_HEIGHT - 15],
+        [CONTENT_HEIGHT + 10, CONTENT_HEIGHT]
+      );
+
+      expect(breaks.length).toEqual(1);
+      expect(breaks[0].y).toEqual(CONTENT_HEIGHT - 15);
+      expect(breaks[0].shift).toBeCloseTo(15, 6);
+    });
+
+    it("pulls the break up through a chain of such lines", () => {
+      var doc = createDoc();
+      var breaks = doc.context2d.computeTextPageBreaks(
+        [CONTENT_HEIGHT - 10, CONTENT_HEIGHT - 16, CONTENT_HEIGHT - 22],
+        [CONTENT_HEIGHT + 10, CONTENT_HEIGHT - 1, CONTENT_HEIGHT - 8]
+      );
+
+      expect(breaks.length).toEqual(1);
+      expect(breaks[0].y).toEqual(CONTENT_HEIGHT - 22);
+    });
+
+    it("keeps a line above the break line where it is when its middle is above it", () => {
+      var doc = createDoc();
+      var breaks = doc.context2d.computeTextPageBreaks(
+        [CONTENT_HEIGHT - 10, CONTENT_HEIGHT - 30],
+        [CONTENT_HEIGHT + 10, CONTENT_HEIGHT - 12]
+      );
+
+      expect(breaks.length).toEqual(1);
+      expect(breaks[0].y).toEqual(CONTENT_HEIGHT - 10);
+    });
     it("accumulates shifts over pages", () => {
       var doc = createDoc();
       var breaks = doc.context2d.computeTextPageBreaks(
@@ -226,7 +260,7 @@ describe("Module: Context2D autoPaging 'text' layout-based page breaks", () => {
       var offsets = [0, 123.456, 2 * CONTENT_HEIGHT + 77.7, 5 * CONTENT_HEIGHT];
       var violations = [];
 
-      for (var seed = 1; seed <= 24; seed++) {
+      for (var seed = 1; seed <= 40; seed++) {
         var random = createRandom(seed);
         var posY = offsets[seed % offsets.length];
         var tops = [];
@@ -234,29 +268,37 @@ describe("Module: Context2D autoPaging 'text' layout-based page breaks", () => {
         var y = random() * 50;
         var rowCount = 150 + Math.floor(random() * 150);
         for (var row = 0; row < rowCount; row++) {
+          // cells of a row with different font sizes, aligned to the top or to the bottom of the row
           var cellCount = 1 + Math.floor(random() * 3);
-          var lineHeight = random() < 0.2 ? 17 : 13;
-          var rowLines = 1;
+          var alignBottom = random() < 0.5;
+          var cells = [];
+          var rowHeight = 0;
           for (var cell = 0; cell < cellCount; cell++) {
+            var lineHeight = [9, 13, 13, 17][Math.floor(random() * 4)];
             var lineCount = 1 + Math.floor(random() * 4);
-            rowLines = Math.max(rowLines, lineCount);
-            for (var line = 0; line < lineCount; line++) {
-              tops.push(y + line * lineHeight);
-              bottoms.push(y + (line + 1) * lineHeight);
+            cells.push({ lineHeight: lineHeight, lineCount: lineCount });
+            rowHeight = Math.max(rowHeight, lineHeight * lineCount);
+          }
+          for (var c = 0; c < cells.length; c++) {
+            var blockHeight = cells[c].lineHeight * cells[c].lineCount;
+            var blockTop = alignBottom ? y + rowHeight - blockHeight : y;
+            for (var line = 0; line < cells[c].lineCount; line++) {
+              tops.push(blockTop + line * cells[c].lineHeight);
+              bottoms.push(blockTop + (line + 1) * cells[c].lineHeight);
             }
           }
-          y += rowLines * lineHeight + (random() < 0.2 ? 8 : 0);
+          y += rowHeight + (random() < 0.2 ? 8 : 0);
         }
-
         var doc = createDoc();
         doc.context2d.posY = posY;
         var breaks = doc.context2d.computeTextPageBreaks(tops, bottoms);
 
-        var shiftOf = function(top) {
+        // texts are placed by their center, see putText()
+        var shiftOf = function(middle) {
           var shift = 0;
           for (
             var b = 0;
-            b < breaks.length && breaks[b].y <= top + 0.0001;
+            b < breaks.length && breaks[b].y <= middle + 0.0001;
             b++
           ) {
             shift = breaks[b].shift;
@@ -278,7 +320,7 @@ describe("Module: Context2D autoPaging 'text' layout-based page breaks", () => {
           }
         }
         for (var i = 0; i < tops.length; i++) {
-          var shift = shiftOf(tops[i]);
+          var shift = shiftOf((tops[i] + bottoms[i]) / 2);
           if (
             pageOf(tops[i] + shift + 0.0001) !==
             pageOf(bottoms[i] + shift - 0.0001)
@@ -382,6 +424,43 @@ describe("Module: Context2D autoPaging 'text' layout-based page breaks", () => {
       expect(getTexts(doc, 2).Marker).toBeUndefined();
     });
 
+    it("does not push a text above the top of the next page", () => {
+      var doc = createDoc();
+      var ctx = doc.context2d;
+      doc.setFontSize(10);
+      ctx.computeTextPageBreaks(
+        [CONTENT_HEIGHT - 10, CONTENT_HEIGHT - 15],
+        [CONTENT_HEIGHT + 10, CONTENT_HEIGHT]
+      );
+
+      // glyph box 10 high, its center is below the top of the first line, the glyph itself starts above it
+      ctx.fillText("B", 10, CONTENT_HEIGHT - 1);
+
+      expect(getTexts(doc, 1).B).toBeUndefined();
+      expect(getTexts(doc, 2).B - 10).toBeGreaterThan(MARGIN - 0.01);
+    });
+
+    it("draws a text that is not part of the lines where it is", () => {
+      var doc = createDoc();
+      var ctx = doc.context2d;
+      doc.setFontSize(10);
+      // like pseudo element content or an input value: drawn by html2canvas, but not a text node of the element
+      ctx.computeTextPageBreaks([100], [113]);
+
+      ctx.fillText("Orphan", 20, CONTENT_HEIGHT + 1);
+      ctx.fillText("After", 20, CONTENT_HEIGHT + 30);
+
+      expect(
+        pdfContent.parsePage(doc, 1).texts.map(item => item.text.trim())
+      ).toEqual(["Orphan"]);
+      expect(getTexts(doc, 1).Orphan).toBeCloseTo(
+        MARGIN + CONTENT_HEIGHT + 1,
+        2
+      );
+      // texts around it are not moved
+      expect(getTexts(doc, 2).After).toBeCloseTo(MARGIN + 30, 2);
+      expect(doc.context2d.textPageBreaks).toEqual([]);
+    });
     it("draws a line that starts exactly on the boundary at the top of the next page", () => {
       var doc = createDoc();
       var ctx = doc.context2d;

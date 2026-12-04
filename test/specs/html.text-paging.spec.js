@@ -365,7 +365,7 @@ describe("Module: html autoPaging 'text'", () => {
       var rowCount = 70;
       var doc = createDoc();
 
-      await render(doc, headersMarkup(rowCount), { scale: 0.5 });
+      var { endY } = await render(doc, headersMarkup(rowCount), { scale: 0.5 });
 
       var lines = readLines(doc);
       expect(doc.getNumberOfPages()).toBeGreaterThan(1);
@@ -381,6 +381,8 @@ describe("Module: html autoPaging 'text'", () => {
         expect(row.text).toContain(`add${i};`);
         expectBarBehind(added, row);
       }
+      // the end y is in jsPDF units, not in CSS px
+      expectBoxAroundLines(doc, lines, endY);
       pdfContent.expectBalancedGraphicsState(doc);
     }, 120000);
   });

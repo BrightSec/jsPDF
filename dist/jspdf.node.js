@@ -1,7 +1,7 @@
 /** @license
  *
  * jsPDF - PDF Document creation from JavaScript
- * Version 4.2.1 Built on 2026-12-04T09:25:25.122Z
+ * Version 4.2.1 Built on 2026-12-04T10:29:35.643Z
  *                      CommitID 00000000
  *
  * Copyright (c) 2010-2025 James Hall <james@parall.ax>, https://github.com/MrRio/jsPDF
@@ -14856,7 +14856,10 @@ function parseFontFamily(input) {
    * Computes page breaks for autoPaging: 'text' from text line boxes. Coordinates are in canvas space (the space of
    * fillText() coordinates after transformation, posY not included).
    * For every page boundary the lines crossing it are moved to the next page: the break starts at the highest top
-   * of these lines and everything below it is shifted down. Lines taller than a page are not moved.
+   * of these lines (or of a line that starts above it but would be moved with them) and everything below it is shifted
+   * down. Lines taller than a page are not moved.
+   * Only lines passed in are taken into account: text that html2canvas draws but that is not part of them, like pseudo
+   * element content or input values, is drawn where it is and can cross a page boundary.
    *
    * @name computeTextPageBreaks
    * @function
@@ -14923,8 +14926,8 @@ function parseFontFamily(input) {
     return breaks;
   };
 
-  // tops are sorted ascending; returns the highest top and the lowest bottom of lines crossing y, null if there are none
-  var findLinesCrossing = function(tops, bottoms, maxLineHeight, y) {
+  // index of the first line (tops are sorted ascending) that starts at or below y - PAGING_EPSILON
+  var findFirstLineBelow = function(tops, y) {
     var low = 0;
     var high = tops.length;
     while (low < high) {
@@ -14935,10 +14938,18 @@ function parseFontFamily(input) {
         high = middle;
       }
     }
+    return low;
+  };
+
+  // Returns the top of the first line that has to be moved to the next page and the bottom of the lines crossing y,
+  // null if no line crosses y. The break starts at the highest top of the crossing lines. A line that doesn't cross y
+  // but starts above that top and has its middle below it is moved too (texts are placed by their center), so the break
+  // is pulled up to its top, until no such line is left: nothing is moved to a position above the top of the next page.
+  var findLinesCrossing = function(tops, bottoms, maxLineHeight, y) {
     var top = Infinity;
     var bottom = -Infinity;
     for (
-      var i = low - 1;
+      var i = findFirstLineBelow(tops, y) - 1;
       i >= 0 && tops[i] > y - maxLineHeight - PAGING_EPSILON;
       i--
     ) {
@@ -14947,7 +14958,25 @@ function parseFontFamily(input) {
         bottom = Math.max(bottom, bottoms[i]);
       }
     }
-    return top === Infinity ? null : { top: top, bottom: bottom };
+    if (top === Infinity) {
+      return null;
+    }
+
+    var pulledUp = true;
+    while (pulledUp) {
+      pulledUp = false;
+      for (
+        var j = findFirstLineBelow(tops, top) - 1;
+        j >= 0 && tops[j] > top - maxLineHeight - PAGING_EPSILON;
+        j--
+      ) {
+        if ((tops[j] + bottoms[j]) / 2 >= top - PAGING_EPSILON) {
+          top = tops[j];
+          pulledUp = true;
+        }
+      }
+    }
+    return { top: top, bottom: bottom };
   };
   // index of the last break with break.y <= y, -1 if there is none
   var findBreakIndex = function(breaks, y) {
@@ -16704,16 +16733,20 @@ function parseFontFamily(input) {
       });
   };
 
+  /** custom: the scale html2canvas renders with, it falls back to the device pixel ratio like html2canvas does */
+  function getRenderScale(html2canvasOptions) {
+    return typeof html2canvasOptions.scale === "number"
+      ? html2canvasOptions.scale
+      : window.devicePixelRatio || 1;
+  }
+
   /**
    * custom: collects line boxes of all text nodes in canvas coordinates, i.e. the coordinates html2canvas passes to
    * fillText(): relative to the rendered element and multiplied by the html2canvas scale.
    * One getClientRects() call per text node (one rect per line fragment); layout is read only, nothing is written.
    */
   function collectTextLineBoxes(container, html2canvasOptions) {
-    var scale =
-      typeof html2canvasOptions.scale === "number"
-        ? html2canvasOptions.scale
-        : window.devicePixelRatio || 1;
+    var scale = getRenderScale(html2canvasOptions);
     var originY =
       container.getBoundingClientRect().top + (html2canvasOptions.y || 0);
     var tops = [];
@@ -16828,6 +16861,9 @@ function parseFontFamily(input) {
           pdf.context2d.linkMeta = { href, bounds };
         };
 
+        // custom: effective scale of the render, used to convert the element height for the returned end y position
+        this.prop.renderScale = getRenderScale(options);
+
         // custom: autoPaging 'text' breaks are computed from layout before drawing (see Context2D.computeTextPageBreaks)
         if (pdf.context2d.autoPaging === "text") {
           var lineBoxes = collectTextLineBoxes(this.prop.container, options);
@@ -16862,14 +16898,15 @@ function parseFontFamily(input) {
         this.prop.canvas = canvas;
         document.body.removeChild(this.prop.overlay);
 
-        // custom: calculate and return last y position, including the space added by autoPaging 'text' breaks
+        // custom: calculate and return last y position in jsPDF units: the height of the element is in CSS px and
+        // the space added by autoPaging 'text' breaks is already in jsPDF units
         var textPageBreaks = this.opt.jsPDF.context2d.textPageBreaks;
         var textPagingShift = textPageBreaks.length
           ? textPageBreaks[textPageBreaks.length - 1].shift
           : 0;
         return (
           this.opt.jsPDF.context2d.posY +
-          this.prop.container.offsetHeight +
+          this.prop.container.offsetHeight * this.prop.renderScale +
           textPagingShift
         );
       });
@@ -17406,7 +17443,12 @@ function parseFontFamily(input) {
    * </li>
    * <li>
    *   <code>'text'</code>: Trys not to cut text in half across page breaks. Works best for documents consisting
-   *   mostly of a single column of text.
+   *   mostly of a single column of text. Lines that cross a page break are moved to the next page together with
+   *   everything below them, and backgrounds and images crossing the break are split. The breaks are computed
+   *   from the text nodes of the rendered element, using its layout in the current window: text html2canvas draws that
+   *   is not a text node (pseudo element content, input values) is not considered and can cross a page break, and
+   *   layout that depends on the size of the window (<code>vh</code> units, media queries) can differ from the one
+   *   html2canvas renders when it renders a clone of the element.
    * </li>
    * </ul>
    * Default is <code>true</code>.

@@ -1774,7 +1774,10 @@ import {
    * Computes page breaks for autoPaging: 'text' from text line boxes. Coordinates are in canvas space (the space of
    * fillText() coordinates after transformation, posY not included).
    * For every page boundary the lines crossing it are moved to the next page: the break starts at the highest top
-   * of these lines and everything below it is shifted down. Lines taller than a page are not moved.
+   * of these lines (or of a line that starts above it but would be moved with them) and everything below it is shifted
+   * down. Lines taller than a page are not moved.
+   * Only lines passed in are taken into account: text that html2canvas draws but that is not part of them, like pseudo
+   * element content or input values, is drawn where it is and can cross a page boundary.
    *
    * @name computeTextPageBreaks
    * @function
@@ -1841,8 +1844,8 @@ import {
     return breaks;
   };
 
-  // tops are sorted ascending; returns the highest top and the lowest bottom of lines crossing y, null if there are none
-  var findLinesCrossing = function(tops, bottoms, maxLineHeight, y) {
+  // index of the first line (tops are sorted ascending) that starts at or below y - PAGING_EPSILON
+  var findFirstLineBelow = function(tops, y) {
     var low = 0;
     var high = tops.length;
     while (low < high) {
@@ -1853,10 +1856,18 @@ import {
         high = middle;
       }
     }
+    return low;
+  };
+
+  // Returns the top of the first line that has to be moved to the next page and the bottom of the lines crossing y,
+  // null if no line crosses y. The break starts at the highest top of the crossing lines. A line that doesn't cross y
+  // but starts above that top and has its middle below it is moved too (texts are placed by their center), so the break
+  // is pulled up to its top, until no such line is left: nothing is moved to a position above the top of the next page.
+  var findLinesCrossing = function(tops, bottoms, maxLineHeight, y) {
     var top = Infinity;
     var bottom = -Infinity;
     for (
-      var i = low - 1;
+      var i = findFirstLineBelow(tops, y) - 1;
       i >= 0 && tops[i] > y - maxLineHeight - PAGING_EPSILON;
       i--
     ) {
@@ -1865,7 +1876,25 @@ import {
         bottom = Math.max(bottom, bottoms[i]);
       }
     }
-    return top === Infinity ? null : { top: top, bottom: bottom };
+    if (top === Infinity) {
+      return null;
+    }
+
+    var pulledUp = true;
+    while (pulledUp) {
+      pulledUp = false;
+      for (
+        var j = findFirstLineBelow(tops, top) - 1;
+        j >= 0 && tops[j] > top - maxLineHeight - PAGING_EPSILON;
+        j--
+      ) {
+        if ((tops[j] + bottoms[j]) / 2 >= top - PAGING_EPSILON) {
+          top = tops[j];
+          pulledUp = true;
+        }
+      }
+    }
+    return { top: top, bottom: bottom };
   };
   // index of the last break with break.y <= y, -1 if there is none
   var findBreakIndex = function(breaks, y) {
